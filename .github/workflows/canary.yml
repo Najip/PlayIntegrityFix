@@ -1,0 +1,309 @@
+# Unofficial Canary builder for this fork.
+# Builds the newest upstream commit once a day and reposts the "Canary"
+# pre-release, so its date is always the build date. The release notes keep a
+# short "what's new" history across builds. The module's updateJson is pointed
+# at this Canary release before compiling, so the root manager's update button
+# stays on the Canary channel. This file has its own name, so syncing the fork
+# with upstream never touches it.
+name: Canary
+
+on:
+  schedule:
+    # 21:17 UTC = 05:17 for KOWX712 (UTC+8). 9 of 10 of his active days end by ~03:00 local, so this runs ~2 h later.
+    - cron: '17 21 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Build even if upstream has no new commits'
+        type: boolean
+        default: false
+  push:
+    branches: ['**']
+    paths: ['.github/workflows/canary.yml']
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: canary
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: KOWX712/PlayIntegrityFix
+  UPSTREAM_BRANCH: inject_s
+  MODULE_NAME: PlayIntegrityFix
+  TAG: Canary
+  KEEP_ENTRIES: '10'
+  MAX_COMMITS: '12'
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  canary:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Keep the fork in sync
+        continue-on-error: true
+        run: |
+          R=$GITHUB_REPOSITORY
+          # GitHub pauses schedules after 60 quiet days; re-enabling resets that
+          gh api -X PUT "repos/$R/actions/workflows/canary.yml/enable" >/dev/null || true
+          # Upstream's own workflows have no job to do in this fork
+          gh api "repos/$R/actions/workflows" --paginate \
+            --jq '.workflows[] | select(.state == "active" and (.path | startswith(".github/workflows/")) and .path != ".github/workflows/canary.yml") | "\(.id) \(.path)"' |
+          while read -r id path; do
+            gh api -X PUT "repos/$R/actions/workflows/$id/disable" >/dev/null && echo "Disabled $path" || true
+          done
+          # Fetch upstream into the fork's branch (same as tapping "Sync fork")
+          BR=$(gh api "repos/$R" --jq .default_branch)
+          if out=$(gh api -X POST "repos/$R/merge-upstream" -f branch="$BR" 2>&1); then
+            echo "$out"
+          else
+            echo "::warning::Could not sync $BR with upstream, tap 'Sync fork' on GitHub. Canary builds are not affected. ($out)"
+          fi
+
+      - name: Check upstream for new commits
+        id: check
+        env:
+          FORCE: ${{ inputs.force }}
+        run: |
+          UP_SHA=$(git ls-remote "https://github.com/$UPSTREAM.git" "refs/heads/$UPSTREAM_BRANCH" | cut -f1)
+          if [ -z "$UP_SHA" ]; then echo "::error::Cannot read $UPSTREAM@$UPSTREAM_BRANCH"; exit 1; fi
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json body --jq .body > "$RUNNER_TEMP/prev_body.md" 2>/dev/null || : > "$RUNNER_TEMP/prev_body.md"
+          MARK=$(grep -o '<!-- canary:sha=[0-9a-f]* code=[0-9]* -->' "$RUNNER_TEMP/prev_body.md" | head -n1 || true)
+          PREV_SHA=$(echo "$MARK" | sed -n 's/.*sha=\([0-9a-f]*\).*/\1/p')
+          PREV_CODE=$(echo "$MARK" | sed -n 's/.*code=\([0-9]*\).*/\1/p')
+          BUILD=false
+          if [ "$UP_SHA" != "$PREV_SHA" ] || [ "$FORCE" = "true" ] || [ "$GITHUB_EVENT_NAME" = "push" ]; then BUILD=true; fi
+          echo "Upstream $UPSTREAM@$UPSTREAM_BRANCH: $UP_SHA (last Canary: ${PREV_SHA:-none}) -> build=$BUILD"
+          {
+            echo "sha=$UP_SHA"
+            echo "prev_sha=$PREV_SHA"
+            echo "prev_code=$PREV_CODE"
+            echo "build=$BUILD"
+          } >> "$GITHUB_OUTPUT"
+          if [ "$BUILD" != "true" ]; then echo "No new upstream commits since the last Canary." >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - name: Check out upstream
+        if: steps.check.outputs.build == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ steps.check.outputs.sha }}
+          submodules: recursive
+          fetch-depth: 0
+          path: src
+          persist-credentials: false
+
+      - name: Set up JDK
+        if: steps.check.outputs.build == 'true'
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+          cache-dependency-path: |
+            src/**/*.gradle*
+            src/**/gradle-wrapper.properties
+
+      - name: Set up pnpm
+        if: steps.check.outputs.build == 'true'
+        uses: pnpm/action-setup@v6
+        with:
+          version: latest
+
+      - name: Set up Node
+        if: steps.check.outputs.build == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: pnpm
+          cache-dependency-path: src/webui/pnpm-lock.yaml
+
+      - name: Build WebUI
+        if: steps.check.outputs.build == 'true'
+        working-directory: src/webui
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+
+      - name: Set Canary version and updater
+        if: steps.check.outputs.build == 'true'
+        id: ver
+        env:
+          UP_SHA: ${{ steps.check.outputs.sha }}
+          PREV_CODE: ${{ steps.check.outputs.prev_code }}
+        run: |
+          P=src/module/module.prop
+          BASE_VER=$(sed -n 's/^version=//p' "$P" | head -n1)
+          ORIG_UPDATE_JSON=$(sed -n 's/^updateJson=//p' "$P" | head -n1)
+          SHORT=${UP_SHA:0:7}
+          STAMP=$(date -u +%y%m%d)
+          VERSION="$BASE_VER-Canary ($STAMP-$SHORT)"
+          # Date-based versionCode (yymmddHH) only goes up, so every new Canary shows as an update
+          CODE=$(date -u +%y%m%d%H)
+          if [ -n "$PREV_CODE" ] && [ "$CODE" -le "$PREV_CODE" ]; then CODE=$((PREV_CODE + 1)); fi
+          UPDATE_JSON="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/update.json"
+          ZIP_NAME="$MODULE_NAME-$BASE_VER-Canary-$STAMP-$SHORT.zip"
+          # Patched before compiling: the module can rewrite module.prop from values built into it
+          sed -i -e "s|^version=.*|version=$VERSION|" -e "s|^versionCode=.*|versionCode=$CODE|" -e '/^updateJson=/d' -e '$a\' "$P"
+          echo "updateJson=$UPDATE_JSON" >> "$P"
+          cat "$P"
+          {
+            echo "base=$BASE_VER"
+            echo "version=$VERSION"
+            echo "code=$CODE"
+            echo "zip=$ZIP_NAME"
+            echo "label=$STAMP-$SHORT"
+            echo "update_json=$UPDATE_JSON"
+            echo "orig_update_json=$ORIG_UPDATE_JSON"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        if: steps.check.outputs.build == 'true'
+        working-directory: src
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease
+
+      - name: Package and check
+        if: steps.check.outputs.build == 'true'
+        env:
+          ZIP_NAME: ${{ steps.ver.outputs.zip }}
+          UPDATE_JSON: ${{ steps.ver.outputs.update_json }}
+          ORIG_UPDATE_JSON: ${{ steps.ver.outputs.orig_update_json }}
+        run: |
+          mkdir -p dist
+          (cd src/module && zip -r -9 -q "$GITHUB_WORKSPACE/dist/$ZIP_NAME" .)
+          rm -rf check && mkdir check && unzip -q "dist/$ZIP_NAME" -d check
+          fail() { echo "::error::$1"; exit 1; }
+          [ -f check/classes.dex ] || fail "classes.dex missing from the zip"
+          ls check/zygisk/*.so >/dev/null 2>&1 || fail "zygisk libraries missing from the zip"
+          grep -qxF "updateJson=$UPDATE_JSON" check/module.prop || fail "module.prop does not point at the Canary updater"
+          if [ -n "$ORIG_UPDATE_JSON" ] && grep -rqaF "$ORIG_UPDATE_JSON" check; then
+            fail "upstream's updateJson is still inside the zip; the update button would leave the Canary channel"
+          fi
+          for so in check/zygisk/*.so; do
+            if grep -qa 'updateJson=' "$so" && ! grep -qaF "$UPDATE_JSON" "$so"; then
+              fail "$(basename "$so") rewrites module.prop without the Canary updateJson"
+            fi
+          done
+          ls -l dist
+
+      - name: Write release notes
+        if: steps.check.outputs.build == 'true'
+        env:
+          UP_SHA: ${{ steps.check.outputs.sha }}
+          PREV_SHA: ${{ steps.check.outputs.prev_sha }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          CODE: ${{ steps.ver.outputs.code }}
+          ZIP_NAME: ${{ steps.ver.outputs.zip }}
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os, re, subprocess
+
+          e = os.environ
+          up, branch, sha, prev = e["UPSTREAM"], e["UPSTREAM_BRANCH"], e["UP_SHA"], e.get("PREV_SHA", "")
+          repo, tag = e["GITHUB_REPOSITORY"], e["TAG"]
+          keep, max_commits = int(e["KEEP_ENTRIES"]), int(e["MAX_COMMITS"])
+          base = f"https://github.com/{up}"
+          dl = f"https://github.com/{repo}/releases/download/{tag}"
+          now = datetime.datetime.now(datetime.timezone.utc)
+
+          def git(*args, check=True):
+              r = subprocess.run(["git", "-C", "src", *args], capture_output=True, text=True)
+              return r.stdout.strip() if (r.returncode == 0 or not check) else None
+
+          def clean(s):
+              # No @mentions or #refs, so upstream people and issues are never pinged
+              s = s.replace("@", "@\u200b")
+              s = re.sub(r"#(\d)", "#\u200b\\1", s)
+              return s.replace("<", "&lt;").replace(">", "&gt;")
+
+          rng = since = compare = None
+          if prev and prev != sha and git("merge-base", "--is-ancestor", prev, sha) is not None:
+              rng, since = f"{prev}..{sha}", f"the previous Canary [`{prev[:7]}`]({base}/commit/{prev})"
+              compare = f"{base}/compare/{prev}...{sha}"
+          elif prev != sha:
+              last_tag = git("describe", "--tags", "--abbrev=0", sha)
+              if last_tag:
+                  rng, since = f"{last_tag}..{sha}", f"release {last_tag}"
+                  compare = f"{base}/compare/{last_tag}...{sha}"
+
+          lines = []
+          if prev == sha:
+              lines.append("Rebuild of the same upstream commit, no new commits.")
+          elif rng:
+              log = git("log", "--no-merges", "--format=%H%x09%s", rng) or ""
+              commits = [l.split("\t", 1) for l in log.splitlines() if "\t" in l]
+              count = len(commits)
+              lines.append(f"{count} new commit{'s' if count != 1 else ''} since {since} · [compare]({compare})")
+              lines.append("")
+              for h, subj in commits[:max_commits]:
+                  lines.append(f"- {clean(subj)} ([`{h[:7]}`]({base}/commit/{h}))")
+              if count > max_commits:
+                  lines.append(f"- …and {count - max_commits} more")
+          else:
+              lines.append("First Canary build.")
+
+          entry = "\n".join([f"### {now:%Y-%m-%d %H:%M} UTC · [`{sha[:7]}`]({base}/commit/{sha})", ""] + lines)
+
+          old = open(os.path.join(e["RUNNER_TEMP"], "prev_body.md"), encoding="utf-8").read()
+          m = re.search(r"<!-- history:start -->(.*?)<!-- history:end -->", old, re.S)
+          history = [x.strip() for x in m.group(1).split("<!-- entry -->") if x.strip()] if m else []
+          entries = [entry] + history[: keep - 1]
+
+          body = "\n".join([
+              f"<!-- canary:sha={sha} code={e['CODE']} -->",
+              f"Unofficial **Canary** build of [{up}]({base}) from branch `{branch}`, "
+              f"commit [`{sha[:7]}`]({base}/commit/{sha}).",
+              "",
+              f"Version `{e['VERSION']}` · versionCode `{e['CODE']}` · built {now:%Y-%m-%d %H:%M} UTC",
+              "",
+              "Flash the zip in your root manager. Its update button follows this Canary channel. "
+              f"To go back to stable, install the official release from [{up}]({base}/releases).",
+              "",
+              "## What's new",
+              "<!-- history:start -->",
+              "\n\n<!-- entry -->\n".join(entries),
+              "<!-- history:end -->",
+              "",
+          ])
+          os.makedirs("dist", exist_ok=True)
+          open("notes.md", "w", encoding="utf-8").write(body)
+          changelog = f"# {e['MODULE_NAME']} Canary\n\n" + "\n\n".join(entries) + "\n"
+          open("dist/changelog.md", "w", encoding="utf-8").write(changelog)
+          json.dump({
+              "version": e["VERSION"],
+              "versionCode": int(e["CODE"]),
+              "zipUrl": f"{dl}/{e['ZIP_NAME']}",
+              "changelog": f"{dl}/changelog.md",
+          }, open("dist/update.json", "w"), indent=4)
+          open(e["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8").write(body)
+          PY
+          cat dist/update.json
+
+      - name: Repost Canary release
+        if: steps.check.outputs.build == 'true'
+        env:
+          UP_SHA: ${{ steps.check.outputs.sha }}
+          TITLE: Canary · ${{ steps.ver.outputs.base }} · ${{ steps.ver.outputs.label }}
+        run: |
+          R=$GITHUB_REPOSITORY
+          drop() {
+            gh release delete "$TAG" -R "$R" --cleanup-tag --yes 2>/dev/null || true
+            gh api -X DELETE "repos/$R/git/refs/tags/$TAG" >/dev/null 2>&1 || true
+          }
+          post() {
+            gh release create "$TAG" -R "$R" --prerelease --title "$TITLE" --notes-file notes.md --target "$1" dist/*
+          }
+          drop
+          # Tag the exact upstream commit that was built; fall back to this fork's commit
+          if ! post "$UP_SHA"; then
+            echo "::warning::Could not tag upstream commit $UP_SHA, tagging $GITHUB_SHA instead"
+            drop
+            post "$GITHUB_SHA"
+          fi
+          gh release view "$TAG" -R "$R" --json url,publishedAt,assets --jq '{url, publishedAt, assets: [.assets[].name]}'
