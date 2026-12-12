@@ -36,6 +36,8 @@ env:
   TAG: Canary
   KEEP_ENTRIES: '10'
   MAX_COMMITS: '12'
+  # what is not part of the module: changes to only these never make a new Canary
+  IGNORE_PATHS: '(^|/)[^/]*\.(md|txt)$|^docs/|^\.github/|^LICENSE|^update\.json$|^module\.(yaml|json)$|^\.(gitignore|gitattributes|editorconfig)$'
   GH_TOKEN: ${{ github.token }}
 
 jobs:
@@ -76,7 +78,24 @@ jobs:
           PREV_SHA=$(echo "$MARK" | sed -n 's/.*sha=\([0-9a-f]*\).*/\1/p')
           PREV_CODE=$(echo "$MARK" | sed -n 's/.*code=\([0-9]*\).*/\1/p')
           BUILD=false
-          if [ "$UP_SHA" != "$PREV_SHA" ] || [ "$FORCE" = "true" ] || [ "$GITHUB_EVENT_NAME" = "push" ]; then BUILD=true; fi
+          # a new upstream commit, or a manual run with "force" (editing this file builds only when there is something new)
+          if [ "$UP_SHA" != "$PREV_SHA" ] || [ "$FORCE" = "true" ]; then BUILD=true; fi
+          # Only changes to the module itself make a new Canary: when everything changed since the last one is docs,
+          # READMEs, CI or repo metadata (IGNORE_PATHS), nothing is built. The release keeps the last built commit, so
+          # those commits still show in the next build's "what's new".
+          if [ "$BUILD" = true ] && [ -n "$PREV_SHA" ] && [ "$FORCE" != "true" ]; then
+            if FILES=$(gh api "repos/$UPSTREAM/compare/$PREV_SHA...$UP_SHA" --jq '.files[].filename' 2>/dev/null) && [ -n "$FILES" ] \
+               && [ "$(printf '%s\n' "$FILES" | wc -l)" -lt 300 ]; then
+              CODE_FILES=$(printf '%s\n' "$FILES" | grep -Ev "$IGNORE_PATHS" || true)
+              if [ -z "$CODE_FILES" ]; then
+                BUILD=false
+                echo "Only docs or metadata changed since the last Canary:"; printf '  %s\n' $FILES
+                echo "No new Canary; these commits show in the next build's notes." >> "$GITHUB_STEP_SUMMARY"
+              else
+                echo "Module files changed since the last Canary:"; printf '%s\n' "$CODE_FILES" | head -n 20 | sed 's/^/  /'
+              fi
+            fi
+          fi
           echo "Upstream $UPSTREAM@$UPSTREAM_BRANCH: $UP_SHA (last Canary: ${PREV_SHA:-none}) -> build=$BUILD"
           {
             echo "sha=$UP_SHA"
